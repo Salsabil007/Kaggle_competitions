@@ -7,6 +7,8 @@ from torch.utils.data import DataLoader, Dataset
 from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import StandardScaler
 from xgboost import XGBClassifier
+from lightgbm import LGBMClassifier
+import lightgbm as lgb
 from sklearn.metrics import roc_auc_score
 
 
@@ -68,6 +70,37 @@ def evaluate(model, val_dl):
     val_loss = [x["val_loss"] for x in val_per_epoch]
     val_acc = [x["val_acc"] for x in val_per_epoch]
     return sum(val_loss) / len(val_loss), sum(val_acc) / len(val_acc)
+
+
+class LightGBMChurn:
+    def __init__(self, n_estimators=1000, learning_rate=0.05, max_depth=5, random_state=0):
+        self.model = LGBMClassifier(
+            n_estimators=n_estimators,
+            learning_rate=learning_rate,
+            max_depth=max_depth,
+            random_state=random_state,
+        )
+        self.scaler = StandardScaler()
+        self.num_cols = ["tenure", "MonthlyCharges", "TotalCharges", "AvgCharge"]
+
+    def fit(self, X_train, y_train, X_val, y_val):
+        X_train = X_train.copy()
+        X_val = X_val.copy()
+        X_train[self.num_cols] = self.scaler.fit_transform(X_train[self.num_cols])
+        X_val[self.num_cols] = self.scaler.transform(X_val[self.num_cols])
+        self.model.fit(
+            X_train, y_train,
+            eval_set=[(X_val, y_val)],
+            callbacks=[lgb.early_stopping(10), lgb.log_evaluation(50)]
+        )
+        val_preds = self.model.predict_proba(X_val)[:, 1]
+        print("LightGBM ROC-AUC:", roc_auc_score(y_val, val_preds))
+        return self
+
+    def predict_proba(self, X_test):
+        X_test = X_test.copy()
+        X_test[self.num_cols] = self.scaler.transform(X_test[self.num_cols])
+        return self.model.predict_proba(X_test)[:, 1]
 
 
 def fit(model, lr, epoch, train_dl, val_dl, opt=torch.optim.Adam):
@@ -133,10 +166,6 @@ if __name__ == "__main__":
     model = ChurnPred(X.shape[1], loss_fn)
     fit(model, lr=0.01, epoch=100, train_dl=train_loader, val_dl=test_loader)
 
-    # ------------------------------------------------------------------ #
-    #  Approach 2: XGBoost (submission model)                             #
-    # ------------------------------------------------------------------ #
-
     train = pd.read_csv("./Data/train.csv")
     print(train.info())
     print(train.isnull().sum())
@@ -174,6 +203,21 @@ if __name__ == "__main__":
 
     # split first, then fit scaler on training data only
     X_train, X_val, y_train, y_val = train_test_split(X, y, test_size=0.2, random_state=42)
+
+    # ------------------------------------------------------------------ #
+    #  Approach 3: LightGBM                                               #
+    # ------------------------------------------------------------------ #
+
+    lgbm = LightGBMChurn()
+    lgbm.fit(X_train, y_train, X_val, y_val)
+    lgbm_preds = lgbm.predict_proba(X_test)
+
+    lgbm_submission = pd.DataFrame({"id": test_ids, "Churn": lgbm_preds})
+    lgbm_submission.to_csv("Data/submission_lgbm.csv", index=False)
+
+    # ------------------------------------------------------------------ #
+    #  Approach 2: XGBoost (submission model)                             #
+    # ------------------------------------------------------------------ #
 
     scaler = StandardScaler()
     cols = ["tenure", "MonthlyCharges", "TotalCharges", "AvgCharge"]
